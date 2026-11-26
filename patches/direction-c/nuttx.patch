@@ -1,0 +1,155 @@
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_i2s.c b/arch/xtensa/src/esp32s3/esp32s3_i2s.c
+index 46cfb21a1f4..02454b2d15c 100644
+--- a/arch/xtensa/src/esp32s3/esp32s3_i2s.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_i2s.c
+@@ -308,10 +308,9 @@ struct esp32s3_i2s_s
+ 
+   int  rx_irq;                    /* RX IRQ */
+   bool rx_started;                /* RX channel started */
++  bool rx_stopping;               /* 等待归还最后一个 RX 缓冲。 */
+ #endif /* I2S_HAVE_RX */
+ 
+-  bool streaming;                 /* Is I2S peripheral active? */
+-
+   /* Pre-allocated pool of buffer containers */
+ 
+   sem_t bufsem;                         /* Buffer wait semaphore */
+@@ -1285,6 +1284,15 @@ static void i2s_rx_worker(void *arg)
+ 
+       flags = spin_lock_irqsave(&priv->slock);
+       bfcontainer = (struct esp32s3_buffer_s *)sq_remfirst(&priv->rx.done);
++      if (priv->rx_stopping && sq_empty(&priv->rx.act) &&
++          sq_empty(&priv->rx.pend) && sq_empty(&priv->rx.done))
++        {
++          /* 先归还其他缓冲，再通知上层录音已停止。 */
++
++          bfcontainer->apb->flags |= AUDIO_APB_FINAL;
++          priv->rx_stopping = false;
++        }
++
+       spin_unlock_irqrestore(&priv->slock, flags);
+ 
+       dmadesc = bfcontainer->dma_link;
+@@ -1303,11 +1311,6 @@ static void i2s_rx_worker(void *arg)
+ 
+       DEBUGASSERT(bfcontainer && bfcontainer->callback);
+ 
+-      if (priv->streaming == false)
+-        {
+-          bfcontainer->apb->flags |= AUDIO_APB_FINAL;
+-        }
+-
+       bfcontainer->callback(&priv->dev, bfcontainer->apb,
+                             bfcontainer->arg, bfcontainer->result);
+ 
+@@ -1831,19 +1834,12 @@ static uint32_t i2s_set_datawidth(struct esp32s3_i2s_s *priv)
+                   FIELD_TO_VALUE(I2S_RX_HALF_SAMPLE_BITS,
+                   priv->data_width - 1));
+ 
+-      if (priv->config->audio_std_mode == I2S_TDM_PCM)
+-        {
+-          modifyreg32(I2S_RX_CONF1_REG(priv->config->port),
+-                      I2S_RX_TDM_WS_WIDTH_M,
+-                      FIELD_TO_VALUE(I2S_RX_TDM_WS_WIDTH,
+-                      priv->data_width - 1));
+-        }
+-      else
+-        {
+-          modifyreg32(I2S_RX_CONF1_REG(priv->config->port),
+-                      I2S_RX_TDM_WS_WIDTH_M,
+-                      FIELD_TO_VALUE(I2S_RX_TDM_WS_WIDTH, 1));
+-        }
++      /* Philips 模式的 WS 高电平宽度等于一个时隙。 */
++
++      modifyreg32(I2S_RX_CONF1_REG(priv->config->port), I2S_RX_TDM_WS_WIDTH_M,
++                  FIELD_TO_VALUE(I2S_RX_TDM_WS_WIDTH,
++                    priv->config->audio_std_mode == I2S_TDM_PCM
++                    ? 1 : priv->data_width - 1));
+     }
+ #endif /* I2S_HAVE_RX */
+ 
+@@ -2380,7 +2376,9 @@ static int i2s_rx_interrupt(int irq, void *context, void *arg)
+ 
+           /* Schedule completion of the transfer on the worker thread */
+ 
++          irqstate_t flags = spin_lock_irqsave(&priv->slock);
+           i2s_rx_schedule(priv, cur);
++          spin_unlock_irqrestore(&priv->slock, flags);
+         }
+     }
+ 
+@@ -2554,6 +2552,19 @@ static int i2s_rxchannels(struct i2s_dev_s *dev, uint8_t channels)
+         }
+ 
+       priv->channels = channels;
++
++      /* 单声道从左时隙接收，帧时钟仍保留两个时隙。 */
++
++      modifyreg32(I2S_RX_TDM_CTRL_REG(priv->config->port),
++                  I2S_RX_TDM_TOT_CHAN_NUM_M | I2S_RX_TDM_PDM_CHAN0_EN |
++                  I2S_RX_TDM_PDM_CHAN1_EN,
++                  FIELD_TO_VALUE(I2S_RX_TDM_TOT_CHAN_NUM,
++                                 priv->config->total_slot - 1) |
++                  I2S_RX_TDM_PDM_CHAN0_EN |
++                  (channels == 2 ? I2S_RX_TDM_PDM_CHAN1_EN : 0));
++      modifyreg32(I2S_RX_CONF_REG(priv->config->port),
++                  I2S_RX_MONO | I2S_RX_MONO_FST_VLD,
++                  channels == 1 ? I2S_RX_MONO | I2S_RX_MONO_FST_VLD : 0);
+       return OK;
+     }
+ 
+@@ -2877,7 +2888,7 @@ static int i2s_receive(struct i2s_dev_s *dev, struct ap_buffer_s *apb,
+ 
+       nbytes -= (nbytes % (priv->data_width / 8));
+ 
+-      nbytes = MIN(nbytes, ESP32S3_DMA_BUFLEN_MAX);
++      nbytes = MIN(nbytes, ESP32S3_DMA_BUFLEN_MAX_4B_ALIGNED);
+ 
+       /* Allocate a buffer container in advance */
+ 
+@@ -2967,8 +2978,6 @@ static int i2s_ioctl(struct i2s_dev_s *dev, int cmd, unsigned long arg)
+         {
+           i2sinfo("AUDIOIOC_START\n");
+ 
+-          priv->streaming = true;
+-
+           ret = OK;
+         }
+         break;
+@@ -2983,13 +2992,35 @@ static int i2s_ioctl(struct i2s_dev_s *dev, int cmd, unsigned long arg)
+         {
+           i2sinfo("AUDIOIOC_STOP\n");
+ 
+-          priv->streaming = false;
++#ifdef I2S_HAVE_RX
++          irqstate_t flags = spin_lock_irqsave(&priv->slock);
++          priv->rx_stopping = priv->config->rx_en && !arg;
++          spin_unlock_irqrestore(&priv->slock, flags);
++#endif
+ 
+           ret = OK;
+         }
+         break;
+ #endif /* CONFIG_AUDIO_EXCLUDE_STOP */
+ 
++#ifdef CONFIG_AUDIO
++      case AUDIOIOC_GETBUFFERINFO:
++        {
++          struct ap_buffer_info_s *bufinfo = (struct ap_buffer_info_s *)arg;
++
++          bufinfo->buffer_size = CONFIG_AUDIO_BUFFER_NUMBYTES;
++          if (priv->config->rx_en && !priv->config->tx_en)
++            {
++              bufinfo->buffer_size =
++                MIN(bufinfo->buffer_size, ESP32S3_DMA_BUFLEN_MAX_4B_ALIGNED);
++            }
++          bufinfo->nbuffers = CONFIG_AUDIO_NUM_BUFFERS;
++          ret = OK;
++        }
++        break;
++
++#endif
++
+       /* AUDIOIOC_ALLOCBUFFER - Allocate an audio buffer
+        *
+        *   ioctl argument:  pointer to an audio_buf_desc_s structure

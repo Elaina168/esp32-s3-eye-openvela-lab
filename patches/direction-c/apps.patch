@@ -1,0 +1,16 @@
+diff --git a/system/nxrecorder/nxrecorder_main.c b/system/nxrecorder/nxrecorder_main.c
+index a8cf28552..d3a4a16dc 100644
+--- a/system/nxrecorder/nxrecorder_main.c
++++ b/system/nxrecorder/nxrecorder_main.c
+@@ -592,6 +592,11 @@ int main(int argc, FAR char *argv[])
+                   continue;
+                 }
+ 
++              if (arg == NULL)
++                {
++                  arg = cmd + strlen(cmd);
++                }
++
+               /* Remove leading spaces from arg */
+ 
+               while (*arg == ' ')
