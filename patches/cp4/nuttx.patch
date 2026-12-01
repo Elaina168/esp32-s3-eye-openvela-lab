@@ -1,0 +1,221 @@
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c b/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
+index 2b5e534a90c..2dba21a62c9 100644
+--- a/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_allocateheap.c
+@@ -115,7 +115,13 @@ void up_allocate_heap(void **heap_start, size_t *heap_size)
+    */
+ 
+   ubase = (uintptr_t)(_sheap) + XTENSA_IMEM_REGION_SIZE;
++#ifdef CONFIG_SMP
++  /* 堆在副核启动之前建立，保留 ROM 启动栈的共享内存。 */
++
++  utop  = (uintptr_t)ets_rom_layout_p->dram0_stack_shared_mem_start;
++#else
+   utop  = (uintptr_t)ets_rom_layout_p->dram0_rtos_reserved_start;
++#endif
+ #endif /* CONFIG_MM_KERNEL_HEAP */
+ 
+   usize = utop - ubase;
+--- a/arch/xtensa/src/esp32s3/esp32s3_cpustart.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_cpustart.c
+@@ -109,6 +109,10 @@
+   struct tcb_s *tcb = current_task(this_cpu());
+   register uint32_t sp;
+ 
++  /* 首次恢复空闲任务前保持普通中断屏蔽。 */
++
++  up_irq_save();
++
+   /* Init idle task to percpu reg */
+ 
+   up_update_task(tcb);
+@@ -158,12 +162,6 @@
+ 
+   up_enable_irq(XTENSA_IRQ_SWINT);
+ 
+-#ifndef CONFIG_SUPPRESS_INTERRUPTS
+-  /* And Enable interrupts */
+-
+-  up_irq_enable();
+-#endif
+-
+ #if XCHAL_CP_NUM > 0
+   xtensa_set_cpenable(CONFIG_XTENSA_CP_INITSET);
+ #endif
+@@ -173,6 +171,11 @@
+    * be the CPUs NULL task.
+    */
+ 
++  /* 启动代码没有可保存的运行任务。让系统调用分发保留预先
++   * 建好的空闲任务上下文，由恢复后的 PS 解除中断屏蔽。
++   */
++
++  g_running_task = NULL;
+   xtensa_context_restore();
+ }
+ 
+--- a/sched/task/task_exithook.c
++++ b/sched/task/task_exithook.c
+@@ -190,7 +190,14 @@
+         {
+           /* Mark that all of the threads in the task group have exited */
+ 
++#ifdef CONFIG_SCHED_CHILD_STATUS
+           nxtask_groupexit(pgrp);
++#else
++          /* 子任务组最后一个线程退出时，归还创建时增加的计数。 */
++
++          DEBUGASSERT(atomic_read(&pgrp->tg_nchildren) > 0);
++          atomic_sub(&pgrp->tg_nchildren, 1);
++#endif
+ 
+           /* Create the siginfo structure.  We don't actually know the cause.
+            * That is a bug. Let's just say that the child task just exited
+diff --git a/include/nuttx/audio/i2s.h b/include/nuttx/audio/i2s.h
+--- a/include/nuttx/audio/i2s.h
++++ b/include/nuttx/audio/i2s.h
+@@ -283,8 +283,12 @@
+  *
+  * Returned Value:
+  *   OK on success; a negated errno value on failure.
+- *
+- ****************************************************************************/
++ *   AUDIOIOC_STOP 可以返回 I2S_STOP_COMPLETE，表示接收缓冲已全部归还，
++ *   不会再通过缓冲回调报告停录完成。
++ *
++ ****************************************************************************/
++
++#define I2S_STOP_COMPLETE 1
+ 
+ #define I2S_IOCTL(d,c,a) \
+   ((d)->ops->i2s_ioctl ? (d)->ops->i2s_ioctl(d,c,a) : -ENOTTY)
+diff --git a/drivers/audio/audio_i2s.c b/drivers/audio/audio_i2s.c
+--- a/drivers/audio/audio_i2s.c
++++ b/drivers/audio/audio_i2s.c
+@@ -289,7 +289,19 @@
+   FAR struct audio_i2s_s *audio_i2s = (FAR struct audio_i2s_s *)dev;
+   FAR struct i2s_dev_s *i2s = audio_i2s->i2s;
+ 
+-  return I2S_IOCTL(i2s, AUDIOIOC_STOP, audio_i2s->playback);
++  int ret = I2S_IOCTL(i2s, AUDIOIOC_STOP, audio_i2s->playback);
++
++  if (ret == I2S_STOP_COMPLETE)
++    {
++#ifdef CONFIG_AUDIO_MULTI_SESSION
++      dev->upper(dev->priv, AUDIO_CALLBACK_COMPLETE, NULL, OK, session);
++#else
++      dev->upper(dev->priv, AUDIO_CALLBACK_COMPLETE, NULL, OK);
++#endif
++      return OK;
++    }
++
++  return ret;
+ }
+ #endif
+ 
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_i2s.c b/arch/xtensa/src/esp32s3/esp32s3_i2s.c
+--- a/arch/xtensa/src/esp32s3/esp32s3_i2s.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_i2s.c
+@@ -2994,8 +2994,21 @@
+ 
+ #ifdef I2S_HAVE_RX
+           irqstate_t flags = spin_lock_irqsave(&priv->slock);
+-          priv->rx_stopping = priv->config->rx_en && !arg;
++          bool stop_rx = priv->config->rx_en && !arg;
++          bool drained = stop_rx && sq_empty(&priv->rx.act) &&
++                         sq_empty(&priv->rx.pend) &&
++                         sq_empty(&priv->rx.done);
++
++          priv->rx_stopping = stop_rx && !drained;
+           spin_unlock_irqrestore(&priv->slock, flags);
++
++          if (drained)
++            {
++              /* 队列已空时，等可能正在进行的最后一次回调归还缓冲。 */
++
++              ret = work_cancel_sync(HPWORK, &priv->rx.work);
++              return ret == -ENOENT || ret >= 0 ? I2S_STOP_COMPLETE : ret;
++            }
+ #endif
+ 
+           ret = OK;
+diff --git a/arch/xtensa/src/common/xtensa_assert.c b/arch/xtensa/src/common/xtensa_assert.c
+--- a/arch/xtensa/src/common/xtensa_assert.c
++++ b/arch/xtensa/src/common/xtensa_assert.c
+@@ -190,6 +190,11 @@
+ 
+   _alert("User Exception: EXCCAUSE=%04x task: %s\n",
+          exccause, get_task_name(running_task()));
++  _alert("Fault CPU=%d PC=%08" PRIx32 " PS=%08" PRIx32
++         " A0=%08" PRIx32 " A1=%08" PRIx32
++         " VADDR=%08" PRIx32 "\n",
++         this_cpu(), regs[REG_PC], regs[REG_PS], regs[REG_A0],
++         regs[REG_A1], regs[REG_EXCVADDR]);
+ 
+   PANIC_WITH_REGS("user panic", regs); /* Should not return */
+   for (; ; );
+diff --git a/arch/xtensa/src/esp32s3/esp32s3_rt_timer.c b/arch/xtensa/src/esp32s3/esp32s3_rt_timer.c
+--- a/arch/xtensa/src/esp32s3/esp32s3_rt_timer.c
++++ b/arch/xtensa/src/esp32s3/esp32s3_rt_timer.c
+@@ -611,7 +611,9 @@
+ 
+   modifyreg32(SYSTIMER_INT_CLR_REG, 0, SYSTIMER_TARGET2_INT_CLR);
+ 
+-  flags = enter_critical_section();
++  /* 运行和超时链表与服务线程共用同一把锁。 */
++
++  flags = spin_lock_irqsave(&priv->lock);
+ 
+   /* Check if there is a timer running */
+ 
+@@ -661,6 +663,8 @@
+       rt_timer_setalarm(true);
+     }
+ 
++  spin_unlock_irqrestore(&priv->lock, flags);
++
+   if (wake)
+     {
+       /* Wake up the thread to process timed-out timers */
+@@ -672,7 +676,6 @@
+         }
+     }
+ 
+-  leave_critical_section(flags);
+ 
+   return OK;
+ }
+@@ -805,7 +808,7 @@
+   irqstate_t flags;
+   struct esp32s3_rt_priv_s *priv = &g_rt_priv;
+ 
+-  flags = enter_critical_section();
++  flags = spin_lock_irqsave(&priv->lock);
+ 
+   if (timer->state == RT_TIMER_READY)
+     {
+@@ -817,11 +820,13 @@
+     }
+   else if (timer->state == RT_TIMER_DELETE)
+     {
+-      goto exit;
++      spin_unlock_irqrestore(&priv->lock, flags);
++      return;
+     }
+ 
+   list_add_after(&priv->toutlist, &timer->list);
+   timer->state = RT_TIMER_DELETE;
++  spin_unlock_irqrestore(&priv->lock, flags);
+ 
+   /* Wake up the thread to process deleted timers */
+ 
+@@ -830,9 +835,6 @@
+     {
+       tmrerr("ERROR: Failed to post sem ret=%d\n", ret);
+     }
+-
+-exit:
+-  leave_critical_section(flags);
+ }
+ 
+ /****************************************************************************
