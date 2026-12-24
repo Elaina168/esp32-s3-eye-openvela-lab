@@ -6,6 +6,16 @@
 - 方向 B：LCD 的 SPI DMA 与预览显示优化。
 - 方向 C：麦克风录音与采集显示并发优化。
 
+## 下载最终工程
+
+[完整工程包（约 561 MiB）](https://github.com/Elaina168/esp32-s3-eye-openvela-lab/releases/download/cp4-40mhz/ESP32-S3-EYE-40MHz-engineering.zip)  ·  [40 MHz 验收固件](https://github.com/Elaina168/esp32-s3-eye-openvela-lab/releases/download/cp4-40mhz/candidate-40-patched.bin)  ·  [SHA-256 校验值](https://github.com/Elaina168/esp32-s3-eye-openvela-lab/releases/download/cp4-40mhz/SHA256SUMS.txt)
+
+需要在 Ubuntu 上重建时，下载上方完整工程包，解压后进入 `eye40/`，先按包内 README 安装依赖，再运行 `bash scripts/configure.sh` 和 `bash scripts/build.sh`。包内含已集成修改的源码、Linux x86_64 Xtensa GCC 12.2.0、配置、烧录工具和已隐去设备标识的验收记录。GitHub 自动生成的 Source code 压缩包只含本仓库的跟踪文件。
+
+仅烧录时，可将验收固件放入本仓库的 `firmware/`，安装 esptool 5.6.0，确认目标板和端口后执行 `bash scripts/flash.sh /dev/ttyACM0`。该命令会写入 Flash 并读回校验。进入 NSH 后执行 `camera preview 8 2`。并发录音与 WAV 导出见完整工程包的 README 和 [主机脚本](tools/board-demo.py)。
+
+[构建脚本](scripts/build.sh) 和 [配置脚本](scripts/configure.sh) 按完整工程包布局运行。[配置目录](firmware/) 包含验收版完整配置及 defconfig，[源码版本](source-versions.txt) 列出导出时使用的上游提交。
+
 ## 当前进度
 
 CP1 已完成真机启动、原版外设观察和 Goldfish ARM64 的 NSH 验证。CP2 已修复 D1–D4 及复核发现的帧错位。
